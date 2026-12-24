@@ -907,7 +907,7 @@ function New-RestorePoint {
 
 # A tick box with a title, a status and its explanation underneath (not in a tooltip: touch screens cannot hover)
 function New-Check($Title, $Detail, $Tag, $Status, $StatusColor) {
-  $head = New-Object Windows.Controls.TextBlock -Property @{ TextWrapping = 'Wrap' }
+  $head = New-Object Windows.Controls.TextBlock -Property @{ TextWrapping = 'Wrap'; Foreground = '#e6e6e6' }
   $head.Inlines.Add((New-Object Windows.Documents.Run -Property @{ Text = $Title; FontWeight = 'SemiBold' }))
   if ($Status) { $head.Inlines.Add((New-Object Windows.Documents.Run -Property @{ Text = "   $Status"; Foreground = $StatusColor })) }
   $panel = New-Object Windows.Controls.StackPanel -Property @{ Margin = '6,0,12,0' }
