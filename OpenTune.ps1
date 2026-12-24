@@ -13,27 +13,34 @@ try {
 $app = New-Object Windows.Application
 $app.ShutdownMode = 'OnExplicitShutdown'
 
+# ---------------- This PC ----------------
+$Build = [Environment]::OSVersion.Version.Build
+if ($Build -lt 17763) { [void][Windows.MessageBox]::Show('OpenTune needs Windows 10 (version 1809 or newer) or Windows 11.', 'OpenTune'); exit }
+$Pc = Get-CimInstance Win32_ComputerSystem
+# A battery alone does not mean laptop: a desktop on a UPS reports one too.
+function Test-Laptop($PcType, $Chassis) { $PcType -in 2, 8 -or [bool]($Chassis | Where-Object { $_ -in 8, 9, 10, 11, 14, 30, 31, 32 }) }
+$IsLaptop = Test-Laptop $Pc.PCSystemTypeEx (Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue).ChassisTypes
+$CpuName = "$((Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue).ProcessorNameString)".Trim()
+$DualCcdRx = 'Ryzen 9 \d{4}H?X3D'   # desktop 7950X3D and laptop 7945HX3D alike
+
 # ---------------- Tweak catalogue ----------------
 # Reg:      @(Path, Name, Value, WindowsDefault)   WindowsDefault $null = absent by default
 #           (single entry needs a leading comma: Reg = @(,@(...)) or PowerShell flattens it)
 # Services: @(Name, StartOnApply, StartOnRevert)   sc.exe values: disabled | demand | auto | delayed-auto
 # Apply/Revert/Test: script blocks for anything that is not a registry value or service
 # Save/Restore:      capture the user's current state before Apply, and put it back on Revert
+# DesktopOnly / MinBuild: hide the tweak on PCs it does not suit (it stays visible there if it still has something to undo)
 # Before any tweak is applied, the exact previous registry values / service start types are saved to
 # %ProgramData%\OpenTune\backup.json. Revert restores those; without a backup it uses Windows defaults.
 $GuidRx = '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
 $Tweaks = @(
-  @{ Category = 'Performance'; Name = 'Ultimate Performance power plan'
-     Desc = 'Activates the hidden Ultimate Performance plan. Small gains at best; skip on laptops on battery and on dual-CCD Ryzen X3D (7900X3D/7950X3D/9900X3D/9950X3D), which need Balanced.'
-     Apply   = { $line = powercfg /list | Select-String 'Ultimate Performance' | Select-Object -First 1
-                 if (-not $line) { $line = powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 }
-                 if ("$line" -match $GuidRx) { powercfg -setactive $Matches[1] } else { throw "powercfg said: $line" } }
-     Revert  = { powercfg -setactive 381b4222-f694-41f0-9685-ff5bb260df2e }
-     Save    = { if ("$(powercfg /getactivescheme)" -match $GuidRx) { $Matches[1] } }
-     Restore = { param($v) $ok = "$v" -match "^$GuidRx$"
-                 if ($ok) { powercfg -setactive $v | Out-Null }
-                 if (-not $ok -or $LASTEXITCODE) { powercfg -setactive 381b4222-f694-41f0-9685-ff5bb260df2e } }
-     Test    = { "$(powercfg /getactivescheme)" -match 'Ultimate' } }
+  @{ Category = 'Performance'; Name = 'Ultimate Performance power plan'; DesktopOnly = $true
+     Desc = 'Keeps the hidden Ultimate Performance plan on all the time; Game Boost only uses it while you play. Small gains at best. Not for dual-CCD Ryzen X3D (7900X3D/7950X3D/9900X3D/9950X3D), which need Balanced.'
+     Apply   = { Set-UltimatePlan }
+     Revert  = { Set-Plan $BalancedId }
+     Save    = { Get-ActivePlan }
+     Restore = { param($v) Restore-Plan $v }
+     Test    = { "$(powercfg /getactivescheme)" -match $UltimateRx } }
   @{ Category = 'Performance'; Name = 'Disable Game DVR background recording'
      Desc = 'Stops Xbox Game Bar from recording gameplay in the background.'
      Reg  = @(@('HKCU:\System\GameConfigStore', 'GameDVR_Enabled', 0, 1),
@@ -41,8 +48,8 @@ $Tweaks = @(
   @{ Category = 'Performance'; Name = 'Hardware-accelerated GPU scheduling'
      Desc = 'Lets the GPU schedule its own work. Required for DLSS Frame Generation; measured gains elsewhere are mixed and it can use ~1 GB extra VRAM. Needs a reboot.'
      Reg  = @(,@('HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers', 'HwSchMode', 2, $null)) }
-  @{ Category = 'Performance'; Name = 'Allow global timer resolution (Windows 11)'
-     Desc = 'Lets Game Boost''s 0.5 ms timer apply to your games, not just OpenTune. Windows 11 only; needs one reboot.'
+  @{ Category = 'Performance'; Name = 'Allow global timer resolution (Windows 11)'; MinBuild = 22000
+     Desc = 'Lets Game Boost''s 0.5 ms timer apply to your games, not just OpenTune. Needs one reboot. On laptops it can use more battery, so Boost does not turn it on there by itself.'
      Reg  = @(,@('HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel', 'GlobalTimerResolutionRequests', 1, $null)) }
   @{ Category = 'Performance'; Name = 'Turn off Memory Integrity (security trade-off)'
      Desc = 'Biggest measured FPS gain (~1-5% avg, up to ~17% in some games). Lowers protection against malicious drivers. Valorant still runs (Vanguard stays always-on instead of on-demand); FACEIT may require it for some accounts. Needs a reboot.'
@@ -56,8 +63,8 @@ $Tweaks = @(
   @{ Category = 'Input'; Name = 'Disable Sticky Keys shortcut'
      Desc = 'No more Sticky Keys popup when you tap Shift five times mid-game.'
      Reg  = @(,@('HKCU:\Control Panel\Accessibility\StickyKeys', 'Flags', '506', '510')) }
-  @{ Category = 'Input'; Name = 'Optimizations for windowed games'
-     Desc = 'Windows 11: runs DX10/DX11 games in windowed/borderless mode on the flip model, which Microsoft documents as lower latency (also enables VRR/Auto HDR). Can tear in a few games - cap FPS or use VRR.'
+  @{ Category = 'Input'; Name = 'Optimizations for windowed games'; MinBuild = 22000
+     Desc = 'Runs DX10/DX11 games in windowed/borderless mode on the flip model, which Microsoft documents as lower latency (also enables VRR/Auto HDR). Can tear in a few games - cap FPS or use VRR.'
      Apply   = { Set-DxSetting 'SwapEffectUpgradeEnable' 1 }
      Revert  = { Set-DxSetting 'SwapEffectUpgradeEnable' $null }
      Save    = { Get-DxSetting 'SwapEffectUpgradeEnable' }
@@ -86,12 +93,15 @@ $Tweaks = @(
 
 # Common preinstalled apps. Only installed ones are shown. Media Player, Photos, Store, Xbox, Calculator,
 # Phone Link and Quick Assist are deliberately not listed.
-$Bloat = 'Clipchamp.Clipchamp', 'Microsoft.BingNews', 'Microsoft.BingWeather', 'Microsoft.BingSearch',
-         'Microsoft.Copilot', 'Microsoft.GetHelp', 'Microsoft.Getstarted', 'Microsoft.MicrosoftOfficeHub',
-         'Microsoft.MicrosoftSolitaireCollection', 'Microsoft.OutlookForWindows', 'Microsoft.People',
-         'Microsoft.PowerAutomateDesktop', 'Microsoft.Todos', 'Microsoft.Windows.DevHome',
-         'Microsoft.WindowsFeedbackHub', 'Microsoft.ZuneVideo', 'MicrosoftCorporationII.MicrosoftFamily',
-         'MicrosoftTeams', 'MSTeams', 'Microsoft.549981C3F5F10'
+$Bloat = [ordered]@{
+  'Clipchamp.Clipchamp' = 'Clipchamp video editor'; 'Microsoft.BingNews' = 'News'; 'Microsoft.BingWeather' = 'Weather'
+  'Microsoft.BingSearch' = 'Bing web search'; 'Microsoft.Copilot' = 'Copilot'; 'Microsoft.GetHelp' = 'Get Help'
+  'Microsoft.Getstarted' = 'Tips'; 'Microsoft.MicrosoftOfficeHub' = 'Microsoft 365 hub'
+  'Microsoft.MicrosoftSolitaireCollection' = 'Solitaire Collection'; 'Microsoft.OutlookForWindows' = 'Outlook (new)'
+  'Microsoft.People' = 'People'; 'Microsoft.PowerAutomateDesktop' = 'Power Automate'; 'Microsoft.Todos' = 'Microsoft To Do'
+  'Microsoft.Windows.DevHome' = 'Dev Home'; 'Microsoft.WindowsFeedbackHub' = 'Feedback Hub'; 'Microsoft.ZuneVideo' = 'Movies & TV'
+  'MicrosoftCorporationII.MicrosoftFamily' = 'Family Safety'; 'MicrosoftTeams' = 'Teams (old personal version)'
+  'MSTeams' = 'Microsoft Teams'; 'Microsoft.549981C3F5F10' = 'Cortana' }
 
 # ---------------- Engine ----------------
 $BackupFile = Join-Path $env:ProgramData 'OpenTune\backup.json'
@@ -185,6 +195,53 @@ function Restore-RegSnapshot($s) {
   } else { Remove-ItemProperty -Path $s.Path -Name $s.Name -ErrorAction SilentlyContinue }
 }
 
+# ---- Power: desktops switch power plan; laptops switch power mode (Settings > System > Power), as most only support the Balanced plan ----
+# Plans are found by ID because Windows translates their names. $OurPlanId is the fixed ID OpenTune gives its copy, so it never piles up duplicates.
+$BalancedId = '381b4222-f694-41f0-9685-ff5bb260df2e'
+$UltimateId = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+$OurPlanId  = 'ed77c746-784d-4933-aded-09f7ea55844b'
+$UltimateRx = "$UltimateId|$OurPlanId|Ultimate Performance"
+$BestModeId = 'ded574b5-45a0-4f42-8737-46345c09c238'   # power mode "Best performance"
+function Get-ActivePlan { if ("$(powercfg /getactivescheme)" -match $GuidRx) { $Matches[1] } }
+function Set-Plan($Id) { powercfg -setactive $Id | Out-Null; if ($LASTEXITCODE) { throw "Windows refused power plan $Id" } }
+function Restore-Plan($Id) {   # the old plan may have been deleted since: fall back to Balanced
+  if ("$Id" -match "^$GuidRx$") { try { Set-Plan $Id; return } catch {} }
+  Set-Plan $BalancedId
+}
+function Set-UltimatePlan {
+  $line = "$(powercfg /list | Select-String $UltimateRx | Select-Object -First 1)"
+  if (-not $line) {
+    powercfg -duplicatescheme $UltimateId $OurPlanId | Out-Null
+    if ($LASTEXITCODE) { throw 'this PC does not offer the Ultimate Performance plan' }
+    $line = $OurPlanId
+  }
+  if ($line -match $GuidRx) { Set-Plan $Matches[1] }
+}
+function Get-PowerMode { [Boost]::GetPowerMode() }
+function Set-PowerMode($Id) { [Boost]::SetPowerMode($Id) }
+function Test-PluggedIn { [Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne 'Offline' }
+
+# The setting to go back to stays on disk until it has been put back, so a crash or shutdown during Boost can't leave the PC on full power.
+$PowerFile = Join-Path $env:ProgramData 'OpenTune\power.json'
+function Start-BoostPower {   # returns the line to log
+  if ($CpuName -match $DualCcdRx) { return 'Power: left alone - this dual-CCD X3D CPU needs the Balanced plan for core parking.' }
+  if (-not (Test-PluggedIn)) { return 'Power: left alone - on battery. Plug in and restart Boost for full speed.' }
+  if ($IsLaptop) { $now = Get-PowerMode; if ($now -eq $BestModeId) { return 'Power: already on Best performance.' } }
+  else { $now = Get-ActivePlan; if ("$(powercfg /getactivescheme)" -match $UltimateRx) { return 'Power: already on Ultimate Performance.' } }
+  Write-JsonAtomic $PowerFile ([pscustomobject]@{ Kind = $(if ($IsLaptop) { 'mode' } else { 'plan' }); Previous = $now })
+  if ($IsLaptop) { Set-PowerMode $BestModeId; 'Power: Best performance mode.' } else { Set-UltimatePlan; 'Power: Ultimate Performance plan.' }
+}
+function Restore-BoostPower {   # $true when something was put back
+  if (-not (Test-Path $PowerFile)) { return $false }
+  $o = try { Get-Content $PowerFile -Raw | ConvertFrom-Json } catch { $null }
+  # Windows keeps one power mode for mains and one for battery; the one to put back is the mains one, so wait for the charger.
+  if ($o.Kind -eq 'mode' -and -not (Test-PluggedIn)) { return $false }
+  try {
+    if ($o.Kind -eq 'mode') { if ("$($o.Previous)" -match "^$GuidRx$") { Set-PowerMode $o.Previous } } else { Restore-Plan $o.Previous }
+  } finally { Remove-Item $PowerFile -Force }
+  $true
+}
+
 # Returns 'applied', 'previous' (restored from backup) or 'default' (reverted to Windows defaults)
 function Invoke-Tweak($t, [switch]$Revert) {
   $bk = Read-Backup
@@ -241,6 +298,10 @@ function Test-Tweak($t) {
   }
   return $true
 }
+function Test-TweakFits($t) {   # does this tweak make sense on this PC?
+  if ($Build -lt [int]$t.MinBuild -or ($t.DesktopOnly -and $IsLaptop)) { return $false }
+  [bool]($t.Reg -or $t.Apply -or ($t.Services | Where-Object { Get-Service $_[0] -ErrorAction SilentlyContinue }))
+}
 
 # ---------------- Native calls ----------------
 Add-Type @'
@@ -271,6 +332,12 @@ public static class Boost {
     AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero); CloseHandle(tok);
     int cmd = 4; return NtSetSystemInformation(80, ref cmd, 4);         // SystemMemoryListInformation, MemoryPurgeStandbyList
   }
+
+  // Windows power mode (the Settings > System > Power choice). All zeros = Balanced.
+  [DllImport("powrprof.dll")] static extern uint PowerGetActualOverlayScheme(out Guid mode);
+  [DllImport("powrprof.dll")] static extern uint PowerSetActiveOverlayScheme(Guid mode);
+  public static string GetPowerMode() { Guid g; uint e = PowerGetActualOverlayScheme(out g); if (e != 0) throw new Exception("could not read the power mode (error " + e + ")"); return g.ToString(); }
+  public static void SetPowerMode(string id) { uint e = PowerSetActiveOverlayScheme(new Guid(id)); if (e != 0) throw new Exception("could not set the power mode (error " + e + ")"); }
 
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
   struct DISPLAY_DEVICE { public int cb;
@@ -313,41 +380,49 @@ public static class Boost {
 '@
 
 # ---------------- Health scan (read-only) ----------------
-$DiscreteRx = 'NVIDIA|Radeon RX|Radeon\(TM\) RX|Radeon Pro|Arc\(TM\) [AB]\d'
-$IntegratedRx = 'Radeon\(TM\) Graphics|AMD Radeon Graphics|Intel\(R\) (UHD|HD|Iris|Graphics)'
+$DiscreteRx = 'NVIDIA|Radeon RX|Radeon\(TM\) RX|Radeon Pro|Arc\(TM\) (Pro )?[AB]\d'
+$IntegratedRx = 'Radeon(\(TM\))? (Vega \d+ |\d{3}M ?)?(Graphics|$)|Intel\(R\) (UHD|HD|Iris|Graphics)|Arc\(TM\) (Graphics|\d)'
 function Get-HealthReport {
   $out = New-Object System.Collections.Generic.List[object]
   function Add-Item($Level, $Title, $Detail) { $out.Add([pscustomobject]@{ Level = $Level; Title = $Title; Detail = $Detail }) }
-  $gpus = @(Get-CimInstance Win32_VideoController)
+  $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -notmatch '^(ROOT|SWD)\\' })   # skip virtual screens
   $discrete = @($gpus | Where-Object { $_.Name -match $DiscreteRx })
-  $laptop = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
 
   $checks = [ordered]@{
+    'Charger' = {
+      if ($IsLaptop -and -not (Test-PluggedIn)) { Add-Item 'WARN' 'Running on battery' 'Laptops slow the CPU and graphics chip down a lot on battery. Plug in the charger that came with it before you play.' }
+    }
     'Displays' = {
       foreach ($d in [Boost]::Displays()) {
         $name, $res, $cur, $max = $d -split '\|'
         if ([int]$max - [int]$cur -gt 2) { Add-Item 'WARN' "Monitor running at $cur Hz" "It supports $max Hz at $res. Settings > System > Display > Advanced display > Choose a refresh rate." }
         else { Add-Item 'OK' "Monitor at $cur Hz ($res)" 'Already the highest refresh rate available at this resolution.' }
-        if ($discrete -and -not $laptop -and $name -match $IntegratedRx) {
+        if ($discrete -and -not $IsLaptop -and $name -match $IntegratedRx) {
           Add-Item 'WARN' 'Monitor plugged into the motherboard' "A display runs on $name instead of your $($discrete[0].Name). Move the cable to the graphics card's ports - a common cause of very low FPS."
         }
       }
     }
     'RAM' = {
-      $mods = @(Get-CimInstance Win32_PhysicalMemory)
-      $gb = [math]::Round(($mods | Measure-Object Capacity -Sum).Sum / 1GB)
-      if ($mods.Count -eq 1) { Add-Item 'INFO' 'Single RAM stick (single channel)' 'Two matching sticks give better 1% lows in CPU-heavy games. The gap is small on newer CPUs.' }
+      $mods = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+      $bytes = ($mods | Measure-Object Capacity -Sum).Sum
+      $gb = [math]::Round($(if ($bytes) { $bytes } else { $Pc.TotalPhysicalMemory }) / 1GB)   # some PCs do not report their sticks
+      if ($mods.Count -eq 1) { Add-Item 'INFO' 'Single RAM stick (single channel)' "Two matching sticks give better 1% lows in CPU-heavy games. The gap is small on newer CPUs.$(if ($IsLaptop) { ' Check that your laptop has a free slot first.' })" }
       if ($gb -lt 16) { Add-Item 'WARN' "$gb GB RAM" 'Modern games want 16 GB+. Expect stutter when RAM fills up (Game Boost helps).' }
-      $m = $mods[0]
-      $advice = if ((Get-CimInstance Win32_Processor).Name -match 'Ryzen \d PRO') {
+      $m = $mods | Select-Object -First 1
+      $advice = if ($IsLaptop) {
+        'Laptop RAM normally runs at the speed its maker set, so there is usually nothing to turn on.'
+      } elseif ($CpuName -match 'Ryzen \d PRO' -and $m.SMBIOSMemoryType -eq 34) {
         'Ryzen PRO CPUs do not support EXPO (AMD rates them for DDR5-5200 max). If Task Manager > Performance > Memory > Speed shows 4800, you can try setting DRAM Frequency to 5200 manually in BIOS - a small gain; clear CMOS if it will not boot.'
       } else {
-        'If the kit is rated faster (e.g. DDR5-6000 on the box), open Task Manager > Performance > Memory > Speed. If it is lower than the rating, enable EXPO (AMD) or XMP (Intel) in BIOS - one of the biggest free gains for 1% lows.'
+        'If the kit is rated faster (see the box or the sticker), open Task Manager > Performance > Memory > Speed. If it is lower than the rating, enable EXPO (AMD) or XMP (Intel) in BIOS - one of the biggest free gains for 1% lows.'
       }
-      Add-Item 'INFO' "RAM: $gb GB, kit $("$($m.PartNumber)".Trim()), Windows reports $($m.ConfiguredClockSpeed) (base $($m.Speed))" $advice
+      $kit = "$($m.PartNumber)".Trim()
+      Add-Item 'INFO' "RAM: $gb GB$(if ($kit) { ", kit $kit" })$(if ($m.ConfiguredClockSpeed) { ", Windows reports $($m.ConfiguredClockSpeed) (base $($m.Speed))" })" $advice
     }
     'GPU driver' = {
-      foreach ($g in $discrete) {
+      foreach ($g in $(if ($discrete) { $discrete } else { $gpus })) {
+        if ($g.Name -match 'Microsoft Basic Display') { Add-Item 'WARN' 'Graphics driver is missing' 'Windows is using its basic driver, so games will barely run. Install the driver from the NVIDIA / AMD / Intel website, or your laptop maker''s support page.'; continue }
+        if (-not $g.DriverDate) { continue }
         $age = ((Get-Date) - $g.DriverDate).Days
         if ($age -gt 180) { Add-Item 'WARN' "$($g.Name) driver is $age days old" 'Update it from the NVIDIA / AMD / Intel website or app.' }
         else { Add-Item 'OK' "$($g.Name) driver is $age days old" 'Recent enough.' }
@@ -398,31 +473,81 @@ function Get-HealthReport {
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="OpenTune" Width="820" Height="680" Background="#16181d" Foreground="#e6e6e6"
+        Title="OpenTune" Width="860" Height="720" MinWidth="560" MinHeight="420" Background="#16181d" Foreground="#e6e6e6"
         FontFamily="Segoe UI" FontSize="13" WindowStartupLocation="CenterScreen">
+  <Window.Resources>
+    <Style x:Key="FocusRing"><Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+      <Rectangle Stroke="#7fb2ff" StrokeThickness="2" RadiusX="7" RadiusY="7" Margin="-3"/>
+    </ControlTemplate></Setter.Value></Setter></Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#9aa3ad"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="CheckBox"><Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}"/><Setter Property="Foreground" Value="#e6e6e6"/></Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#2a2f39"/><Setter Property="Foreground" Value="#e6e6e6"/>
+      <Setter Property="BorderBrush" Value="#3d4552"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="14,8"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="Body" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Body" Property="Opacity" Value="0.88"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="Body" Property="Opacity" Value="0.72"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Body" Property="Opacity" Value="0.45"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="TabItem">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TabItem">
+        <Border x:Name="Tab" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,3" Padding="14,8" Cursor="Hand">
+          <ContentPresenter x:Name="Label" ContentSource="Header" TextElement.FontSize="14" TextElement.Foreground="#9aa3ad"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Label" Property="TextElement.Foreground" Value="#e6e6e6"/></Trigger>
+          <Trigger Property="IsSelected" Value="True">
+            <Setter TargetName="Label" Property="TextElement.Foreground" Value="White"/><Setter TargetName="Label" Property="TextElement.FontWeight" Value="SemiBold"/>
+            <Setter TargetName="Tab" Property="BorderBrush" Value="#2f6fed"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="12"/><Setter Property="MinWidth" Value="0"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track" IsDirectionReversed="True">
+          <Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False"/></Track.DecreaseRepeatButton>
+          <Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False"/></Track.IncreaseRepeatButton>
+          <Track.Thumb><Thumb MinHeight="24"><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#566073" CornerRadius="4" Margin="3,0,1,0"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+        </Track>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+  </Window.Resources>
   <Grid Margin="12">
-    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="130"/></Grid.RowDefinitions>
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="96"/></Grid.RowDefinitions>
     <TabControl x:Name="Tabs" Background="#1e2128" BorderBrush="#2c313a">
       <TabItem Header="Boost">
-        <StackPanel Margin="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="20" HorizontalAlignment="Center" VerticalAlignment="Center">
           <Button x:Name="BtnBoost" Content="START GAME BOOST" FontSize="24" FontWeight="Bold" Padding="48,22"
-                  Background="#2f6fed" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                  Background="#2f6fed" Foreground="White" BorderThickness="0"/>
           <TextBlock x:Name="BoostStatus" Margin="0,18,0,0" MaxWidth="500" TextAlignment="Center" TextWrapping="Wrap"
                      Foreground="#e6e6e6" FontSize="14"
-                     Text="Press before you play. Keeps memory clear, sets a 0.5 ms timer and max power plan. Press again (or exit OpenTune) to undo."/>
+                     Text="Press before you play. Frees memory when it runs low, sets a 0.5 ms timer and full power. Press again (or exit OpenTune) to undo."/>
           <Border Margin="0,20,0,0" Padding="14,10" Background="#23272f" CornerRadius="6" MaxWidth="540">
             <StackPanel>
               <CheckBox x:Name="ChkAuto" Foreground="#e6e6e6" Content="Auto Boost: turn on when a game opens, off when it closes"/>
               <StackPanel Orientation="Horizontal" Margin="22,4,0,10">
                 <TextBlock x:Name="GameCount" Foreground="#9aa3ad" VerticalAlignment="Center"/>
-                <Button x:Name="BtnAddGame" Content="Add a game..." Padding="10,3" Margin="10,0,0,0"/>
+                <Button x:Name="BtnAddGame" Content="Add a game..." Padding="12,5" Margin="10,0,0,0"/>
               </StackPanel>
               <CheckBox x:Name="ChkStartup" Foreground="#e6e6e6" Content="Start with Windows (runs quietly in the tray, no admin prompt)"/>
             </StackPanel>
           </Border>
-          <TextBlock Margin="0,18,0,0" MaxWidth="500" TextAlignment="Center" TextWrapping="Wrap" Foreground="#9aa3ad" FontSize="12"
-                     Text="Biggest in-game wins: NVIDIA Reflex / AMD Anti-Lag ON, FPS cap ~3 below refresh (237 on 240 Hz), G-Sync/FreeSync ON, V-Sync OFF, no frame generation in competitive games."/>
-        </StackPanel>
+          <TextBlock x:Name="TipText" Style="{StaticResource Hint}" Margin="0,18,0,0" MaxWidth="500" TextAlignment="Center" FontSize="12"/>
+        </StackPanel></ScrollViewer>
       </TabItem>
       <TabItem Header="Check PC">
         <DockPanel Margin="10">
@@ -441,7 +566,7 @@ $xaml = @'
             <Button x:Name="BtnUndoAll" Content="Undo all OpenTune changes" Padding="14,6"/>
           </StackPanel>
           <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Foreground="#9aa3ad" Margin="0,0,0,4"
-                     Text="Hover a tweak for details. Your current settings are backed up before any change; Revert puts back exactly what you had."/>
+                     Text="Tick the ones you want, then Apply. Your current settings are backed up first; Revert puts back exactly what you had."/>
           <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="TweakList"/></ScrollViewer>
         </DockPanel>
       </TabItem>
@@ -454,22 +579,22 @@ $xaml = @'
         </DockPanel>
       </TabItem>
       <TabItem Header="Tools">
-        <WrapPanel Margin="10">
-          <Button x:Name="BtnRestore" Content="Create restore point" Padding="14,6" Margin="0,0,8,8"/>
-          <Button x:Name="BtnRollback" Content="Open System Restore" Padding="14,6" Margin="0,0,8,8"/>
-          <Button x:Name="BtnClean" Content="Clean temp files" Padding="14,6" Margin="0,0,8,8"/>
-          <Button x:Name="BtnDns" Content="Flush DNS cache" Padding="14,6" Margin="0,0,8,8"/>
-          <Button x:Name="BtnPing" Content="Ping / jitter test" Padding="14,6" Margin="0,0,8,8"/>
-          <Button x:Name="BtnInstall" Content="Install (Start menu + desktop shortcut)" Padding="14,6" Margin="0,0,8,8"/>
-          <Button x:Name="BtnUninstall" Content="Uninstall OpenTune" Padding="14,6" Margin="0,0,8,8"/>
-        </WrapPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="10">
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnRestore" Content="Create restore point" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="A Windows safety copy of your settings you can go back to."/></DockPanel>
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnRollback" Content="Open System Restore" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="Go back to an earlier restore point."/></DockPanel>
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnClean" Content="Clean temp files" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="Deletes leftover temporary files. It asks first and skips files in use."/></DockPanel>
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnDns" Content="Flush DNS cache" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="Can fix websites or game servers that suddenly will not connect."/></DockPanel>
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnPing" Content="Ping / jitter test" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="Measures how fast and steady your internet connection is."/></DockPanel>
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnInstall" Content="Install OpenTune" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="Adds it to Program Files, the Start menu and the desktop."/></DockPanel>
+          <DockPanel Margin="0,0,0,8"><Button x:Name="BtnUninstall" Content="Uninstall OpenTune" Width="190"/><TextBlock Style="{StaticResource Hint}" Margin="14,0,0,0" Text="Removes the shortcuts, Start with Windows and the installed copy."/></DockPanel>
+        </StackPanel></ScrollViewer>
       </TabItem>
       <TabItem Header="Monitor">
-        <TextBlock x:Name="MonText" Margin="16" FontFamily="Consolas" FontSize="15" Foreground="#e6e6e6" Text="Loading..."/>
+        <TextBlock x:Name="MonText" Margin="16" FontFamily="Consolas" FontSize="15" Foreground="#e6e6e6" TextWrapping="Wrap" Text="Loading..."/>
       </TabItem>
     </TabControl>
     <TextBox x:Name="LogBox" Grid.Row="1" Margin="0,8,0,0" IsReadOnly="True" Background="#0f1115"
-             Foreground="#9fe3a6" FontFamily="Consolas" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+             Foreground="#9fe3a6" BorderBrush="#2c313a" Padding="6,4" FontFamily="Consolas" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
   </Grid>
 </Window>
 '@
@@ -493,7 +618,7 @@ if ($SelfTest) {
                     @($null, 1, 'SwapEffectUpgradeEnable=1;') )) {
     $got = Merge-DxString $c[0] 'SwapEffectUpgradeEnable' $c[1]; Check ($got -eq $c[2]) "Merge-DxString '$($c[0])' -> '$got'"
   }
-  Check ((Get-ServiceStart 'WSearch') -in 'disabled', 'demand', 'auto', 'delayed-auto') 'Get-ServiceStart could not read WSearch'
+  Check ((Get-ServiceStart 'EventLog') -in 'disabled', 'demand', 'auto', 'delayed-auto') 'Get-ServiceStart could not read EventLog'
 
   # Backup round-trip on a throwaway key - real settings are never touched
   $BackupFile = Join-Path $env:TEMP "OpenTune-selftest-$PID.json"
@@ -539,6 +664,63 @@ if ($SelfTest) {
   Check ((Get-RunningGame @('powershell')) -eq 'powershell') 'game detection did not see a running process'
   Check ($null -eq (Get-RunningGame @('no-such-game-xyz'))) 'game detection false positive'
 
+  # Other people's hardware
+  foreach ($c in @( @(1, 3, $false), @(2, 1, $true), @(2, 10, $true), @(8, 31, $true), @(0, 9, $true), @(3, 7, $false) )) { Check ((Test-Laptop $c[0] $c[1]) -eq $c[2]) "laptop detection wrong for type $($c[0]) chassis $($c[1])" }
+  foreach ($n in 'NVIDIA GeForce RTX 4060 Laptop GPU', 'AMD Radeon RX 7600M XT', 'Intel(R) Arc(TM) B580 Graphics', 'Intel(R) Arc(TM) A370M Graphics') { Check ($n -match $DiscreteRx -and $n -notmatch $IntegratedRx) "not seen as a graphics card: $n" }
+  foreach ($n in 'AMD Radeon(TM) Graphics', 'AMD Radeon 780M Graphics', 'AMD Radeon(TM) 890M', 'AMD Radeon(TM) Vega 8 Graphics', 'Intel(R) Iris(R) Xe Graphics', 'Intel(R) UHD Graphics 630', 'Intel(R) Arc(TM) Graphics', 'Intel(R) Arc(TM) 140V GPU (16GB)') { Check ($n -match $IntegratedRx -and $n -notmatch $DiscreteRx) "not seen as built-in graphics: $n" }
+  foreach ($c in @( @('AMD Ryzen 9 7950X3D 16-Core Processor', $true), @('AMD Ryzen 9 7945HX3D with Radeon Graphics', $true), @('AMD Ryzen 7 9800X3D 8-Core Processor', $false), @('AMD Ryzen 9 7950X 16-Core Processor', $false) )) { Check (($c[0] -match $DualCcdRx) -eq $c[1]) "X3D detection wrong: $($c[0])" }
+  Check ([Boost]::GetPowerMode() -match "^$GuidRx$") 'could not read the Windows power mode'
+
+  # Boost power on a pretend PC: these stand-ins replace the real power calls, so nothing on this PC changes
+  $PowerFile = Join-Path $env:TEMP "OpenTune-selftest-power-$PID.json"; Remove-Item $PowerFile -ErrorAction SilentlyContinue
+  $real = @{ IsLaptop = $IsLaptop; CpuName = $CpuName; Build = $Build }
+  $fake = @{ Plans = @($BalancedId); Active = $BalancedId; Mode = [guid]::Empty.ToString(); Ac = $true }
+  $CpuName = 'Test CPU'
+  & {
+    function powercfg {   # a non-English Windows: plan names are translated, only the IDs are stable
+      $global:LASTEXITCODE = 0
+      switch ($args[0]) {
+        '/getactivescheme' { "GUID del plan: $($fake.Active)  (Rendimiento)" }
+        '/list'            { $fake.Plans | ForEach-Object { "GUID del plan: $_  (Rendimiento)" } }
+        '-duplicatescheme' { $fake.Plans += $args[2] }
+        '-setactive'       { if ($args[1] -in $fake.Plans) { $fake.Active = $args[1] } else { $global:LASTEXITCODE = 1 } }
+      }
+    }
+    function Get-PowerMode { $fake.Mode }
+    function Set-PowerMode($Id) { $fake.Mode = $Id }
+    function Test-PluggedIn { $fake.Ac }
+
+    $IsLaptop = $false
+    foreach ($i in 1..3) {
+      [void](Start-BoostPower); Check ($fake.Active -eq $OurPlanId) 'desktop: Boost did not switch the power plan'
+      Check (Restore-BoostPower) 'desktop: nothing was put back'; Check ($fake.Active -eq $BalancedId) 'desktop: old plan not put back'
+    }
+    Check ($fake.Plans.Count -eq 2) "desktop: duplicate power plans piled up ($($fake.Plans.Count))"
+    [void](Start-BoostPower); [void](Start-BoostPower)   # crash or shutdown during Boost, then Boost again
+    Check ((Restore-BoostPower) -and $fake.Active -eq $BalancedId) 'desktop: a crash during Boost lost the old plan'
+    $custom = '11111111-2222-3333-4444-555555555555'; $fake.Plans += $custom
+    [void](Start-BoostPower); $fake.Active = $custom; [void](Start-BoostPower)   # crash, then you pick another plan yourself
+    Check ((Restore-BoostPower) -and $fake.Active -eq $custom) 'desktop: your own newer choice of plan was lost'
+    [void](Start-BoostPower); $fake.Plans = @($fake.Plans | Where-Object { $_ -ne $custom })
+    Check ((Restore-BoostPower) -and $fake.Active -eq $BalancedId) 'desktop: deleted old plan did not fall back to Balanced'
+    '{"Kind":"plan","Previous":"x & calc"}' | Set-Content $PowerFile
+    Check ((Restore-BoostPower) -and $fake.Active -eq $BalancedId -and -not (Test-Path $PowerFile)) 'TAMPER: bad power file was not handled'
+    $CpuName = 'AMD Ryzen 9 7950X3D'; [void](Start-BoostPower); Check ($fake.Active -eq $BalancedId) 'dual-CCD X3D: plan was changed'; $CpuName = 'Test CPU'
+
+    $IsLaptop = $true; $before = $fake.Mode
+    [void](Start-BoostPower); Check ($fake.Mode -eq $BestModeId -and $fake.Active -eq $BalancedId) 'laptop: should change the power mode, not the plan'
+    $fake.Ac = $false; Check (-not (Restore-BoostPower) -and (Test-Path $PowerFile)) 'laptop: unplugged mid-game, should wait for the charger'
+    $fake.Ac = $true;  Check ((Restore-BoostPower) -and $fake.Mode -eq $before) 'laptop: old power mode not put back'
+    $fake.Ac = $false; [void](Start-BoostPower); Check ($fake.Mode -eq $before -and -not (Test-Path $PowerFile)) 'laptop: power changed while on battery'
+  }
+  $Build = 19045; $IsLaptop = $true
+  $fits = @($Tweaks | Where-Object { Test-TweakFits $_ }).Name
+  Check (-not ($fits -like 'Ultimate*') -and -not ($fits -like '*(Windows 11)') -and $fits -contains 'Disable mouse acceleration') 'Windows 10 laptop: wrong tweaks offered'
+  $CpuName = 'AMD Ryzen 7 PRO 7840U'
+  $asLaptop = @(Get-HealthReport)
+  Check (-not ($asLaptop | Where-Object { $_.Title -like 'Check failed*' -or $_.Detail -match 'BIOS' })) 'laptop: health scan failed or gave desktop BIOS advice'
+  $IsLaptop = $real.IsLaptop; $CpuName = $real.CpuName; $Build = $real.Build
+
   $health = @(Get-HealthReport)
   Check ($health.Count -gt 0) 'health scan returned nothing'
   foreach ($h in $health | Where-Object { $_.Title -like 'Check failed*' }) { $errors.Add("$($h.Title): $($h.Detail)") }
@@ -563,8 +745,10 @@ if (-not $SelfTest) {
 }
 
 $win = [Windows.Markup.XamlReader]::Parse($xaml)
+$area = [Windows.SystemParameters]::WorkArea   # small laptop screens: keep every button on screen
+$win.Width = [math]::Min($win.Width, $area.Width); $win.Height = [math]::Min($win.Height, $area.Height)
 foreach ($n in 'Tabs', 'TweakList', 'AppList', 'HealthList', 'LogBox', 'MonText', 'BtnApply', 'BtnRevert', 'BtnUndoAll',
-               'BtnRemoveApps', 'BtnRestore', 'BtnClean', 'BtnDns', 'BtnPing', 'BtnRollback', 'BtnBoost', 'BoostStatus', 'BtnScan',
+               'BtnRemoveApps', 'BtnRestore', 'BtnClean', 'BtnDns', 'BtnPing', 'BtnRollback', 'BtnBoost', 'BoostStatus', 'TipText', 'BtnScan',
                'ChkAuto', 'GameCount', 'BtnAddGame', 'ChkStartup', 'BtnInstall', 'BtnUninstall') {
   Set-Variable $n $win.FindName($n)
 }
@@ -603,16 +787,31 @@ function New-RestorePoint {
   } catch { Log "Restore point failed: $_"; return $false }
 }
 
+# A tick box with a title, a status and its explanation underneath (not in a tooltip: touch screens cannot hover)
+function New-Check($Title, $Detail, $Tag, $Status, $StatusColor) {
+  $head = New-Object Windows.Controls.TextBlock -Property @{ TextWrapping = 'Wrap' }
+  $head.Inlines.Add((New-Object Windows.Documents.Run -Property @{ Text = $Title; FontWeight = 'SemiBold' }))
+  if ($Status) { $head.Inlines.Add((New-Object Windows.Documents.Run -Property @{ Text = "   $Status"; Foreground = $StatusColor })) }
+  $panel = New-Object Windows.Controls.StackPanel -Property @{ Margin = '6,0,12,0' }
+  [void]$panel.Children.Add($head)
+  [void]$panel.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $Detail; TextWrapping = 'Wrap'; FontSize = 12; Foreground = '#9aa3ad'; Margin = '0,2,0,0' }))
+  $box = New-Object Windows.Controls.CheckBox -Property @{ Content = $panel; Tag = $Tag; Margin = '6,6' }
+  [Windows.Automation.AutomationProperties]::SetName($box, "$Title $Status")
+  $box
+}
+
 # ---- Tweaks tab ----
 function Show-Tweaks {
   $TweakList.Children.Clear()
   $bk = Read-Backup
-  foreach ($group in $Tweaks | Group-Object { $_.Category }) {
-    [void]$TweakList.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $group.Name; FontSize = 15; FontWeight = 'SemiBold'; Margin = '0,10,0,4'; Foreground = '#7fb2ff' }))
+  foreach ($group in $Tweaks | Where-Object { (Test-TweakFits $_) -or $bk.($_.Name) } | Group-Object { $_.Category }) {
+    [void]$TweakList.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $group.Name; FontSize = 16; FontWeight = 'SemiBold'; Margin = '0,14,0,4'; Foreground = '#7fb2ff' }))
     foreach ($t in $group.Group) {
-      $state = try { if (Test-Tweak $t) { '   [active]' } else { '' } } catch { '' }
-      if ($bk.($t.Name)) { $state += '  (your old settings saved)' }
-      [void]$TweakList.Children.Add((New-Object Windows.Controls.CheckBox -Property @{ Content = "$($t.Name)$state"; ToolTip = $t.Desc; Tag = $t; Margin = '6,3'; Foreground = '#e6e6e6' }))
+      $on = try { Test-Tweak $t } catch { $false }
+      $status, $color = if ($on -and $bk.($t.Name)) { 'On (OpenTune can undo it)', '#5fd38d' }
+                        elseif ($on) { 'On', '#5fd38d' }
+                        elseif ($bk.($t.Name)) { 'Was applied, but something has changed it since', '#ffb347' }
+      [void]$TweakList.Children.Add((New-Check $t.Name $t.Desc $t $status $color))
     }
   }
 }
@@ -642,10 +841,8 @@ $BtnUndoAll.Add_Click({
 Show-Tweaks
 
 # ---- Debloat tab ----
-$installed = (Get-AppxPackage).Name
-foreach ($a in $Bloat | Where-Object { $_ -in $installed }) {
-  [void]$AppList.Children.Add((New-Object Windows.Controls.CheckBox -Property @{ Content = $a; Tag = $a; Margin = '6,3'; Foreground = '#e6e6e6' }))
-}
+$installed = try { (Get-AppxPackage).Name } catch { Log "Could not list the installed apps on this PC: $_" }   # some Windows editions have no app store
+foreach ($a in $Bloat.Keys | Where-Object { $_ -in $installed }) { [void]$AppList.Children.Add((New-Check $Bloat[$a] $a $a)) }
 if (-not $AppList.Children.Count) { [void]$AppList.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = 'None of the listed apps are installed.'; Foreground = '#e6e6e6' })) }
 $BtnRemoveApps.Add_Click({
   $sel = @($AppList.Children | Where-Object { $_ -is [Windows.Controls.CheckBox] -and $_.IsChecked })
@@ -687,7 +884,7 @@ $BtnPing.Add_Click({
 
 # ---- Check PC tab ----
 function Show-Health {
-  $HealthList.Children.Clear()
+  $HealthList.Children.Clear(); Log 'Checking your PC...'
   $colors = @{ OK = '#5fd38d'; WARN = '#ffb347'; INFO = '#7fb2ff' }
   foreach ($h in Get-HealthReport | Sort-Object { @{ WARN = 0; INFO = 1; OK = 2 }[$_.Level] }) {
     $panel = New-Object Windows.Controls.StackPanel -Property @{ Margin = '0,4,0,6' }
@@ -704,8 +901,7 @@ $script:Scanned = $false
 $Tabs.Add_SelectionChanged({ if ($Tabs.SelectedItem.Header -eq 'Check PC' -and -not $script:Scanned) { $script:Scanned = $true; Show-Health } })
 
 # ---- Game Boost: one button, fully undone on Stop or when the window closes ----
-$script:Boosted = $false; $script:PrevPlan = $null
-$powerTweak = $Tweaks | Where-Object { $_.Name -eq 'Ultimate Performance power plan' }
+$script:Boosted = $false
 $timerTweak = $Tweaks | Where-Object { $_.Name -like 'Allow global timer*' }
 
 $script:LastPurge = [datetime]::MinValue
@@ -722,20 +918,12 @@ function Clear-StandbyMemory([switch]$Force) {
   }
 }
 $memTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(5) }
-$memTimer.Add_Tick({ try { Clear-StandbyMemory } catch { Log "Memory check error: $_" } })
+$memTimer.Add_Tick({ try { Clear-StandbyMemory } catch { $memTimer.Stop(); Log "Memory clearing is not available on this PC: $_" } })
 
 function Start-Boost {
-  $cpu = (Get-CimInstance Win32_Processor).Name
-  $onBattery = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Where-Object { $_.BatteryStatus -eq 1 }).Count -gt 0
-  $script:PrevPlan = $null
-  if ($cpu -match 'Ryzen 9 \d{4}X3D') { Log 'Power: dual-CCD X3D CPU - keeping your power plan (AMD needs Balanced for core parking).' }
-  elseif ($onBattery) { Log 'Power: on battery - keeping your power plan.' }
-  else {
-    if ("$(powercfg /getactivescheme)" -match $GuidRx) { $script:PrevPlan = $Matches[1] }
-    try { & $powerTweak.Apply | Out-Null; Log 'Power: Ultimate Performance.' } catch { Log "Power plan failed: $_" }
-  }
-  if ([Environment]::OSVersion.Version.Build -ge 22000 -and -not (Test-Tweak $timerTweak)) {
-    try { Invoke-Tweak $timerTweak | Out-Null; Log 'Timer: enabled global timer requests - reboot once so games get the 0.5 ms timer.' } catch { Log "Timer setting failed: $_" }
+  try { Log (Start-BoostPower) } catch { Log "Power: left alone - $_." }
+  if ($Build -ge 22000 -and -not $IsLaptop -and -not (Test-Tweak $timerTweak)) {
+    try { Invoke-Tweak $timerTweak | Out-Null; Log 'Timer: enabled global timer requests - reboot once so games get the 0.5 ms timer. This stays on; undo it in Tweaks.' } catch { Log "Timer setting failed: $_" }
   }
   Log ('Timer: {0:N2} ms resolution.' -f ([Boost]::SetTimer($true) / 10000))
   try { Clear-StandbyMemory -Force } catch { Log "Memory purge error: $_" }
@@ -748,10 +936,11 @@ function Start-Boost {
 function Stop-Boost {
   $memTimer.Stop()
   [void][Boost]::SetTimer($false)
-  if ($script:PrevPlan) { powercfg -setactive $script:PrevPlan; Log 'Power: previous plan restored.' }
+  try { if (Restore-BoostPower) { Log 'Power: back to your own setting.' } elseif (Test-Path $PowerFile) { Log 'Power: your plugged-in setting comes back when you plug in again.' } }
+  catch { Log "Power: could not put your setting back: $_" }
   $script:Boosted = $false; $script:AutoStarted = $false
   $BtnBoost.Content = 'START GAME BOOST'; $BtnBoost.Background = '#2f6fed'
-  $BoostStatus.Text = 'Boost is OFF. Everything is back to how it was.'
+  $BoostStatus.Text = 'Boost is OFF. Power and timer are back to how they were.'
   $miBoost.Text = 'Start Game Boost'; $notify.Text = 'OpenTune'
   Log 'Game Boost stopped.'
 }
@@ -818,6 +1007,7 @@ $BtnAddGame.Add_Click({
 $gameTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(5) }
 $gameTimer.Add_Tick({
   try {
+    if (-not $script:Boosted -and (Restore-BoostPower)) { Log 'Power: put back your setting from before the last Boost.' }   # after a crash, a shutdown or time on battery
     $game = Get-RunningGame $script:GameNames
     if (-not $game) { $script:HoldOffUntilExit = $false }
     if (-not $script:Settings.AutoBoost) { return }
@@ -825,11 +1015,13 @@ $gameTimer.Add_Tick({
       Log "Game detected: $game - starting Boost."; Start-Boost; $script:AutoStarted = $true
       Notify 'Game Boost ON' "Detected $game. Boost turns off when you close it."
     } elseif (-not $game -and $script:Boosted -and $script:AutoStarted) {
-      Log 'Game closed - stopping Boost.'; Stop-Boost; Notify 'Game Boost OFF' 'Game closed, everything restored.'
+      Log 'Game closed - stopping Boost.'; Stop-Boost; Notify 'Game Boost OFF' 'Game closed. Power and timer are back to normal.'
     }
   } catch { Log "Auto Boost error: $_" }
 })
 $gameTimer.Start()
+
+$app.Add_SessionEnding({ if ($script:Boosted) { Stop-Boost } })   # shutting down mid-game
 
 # ---- Install / start with Windows ----
 # Installed copy lives in Program Files (admin-only), so the elevated logon task can't be hijacked by swapping the exe.
@@ -847,7 +1039,7 @@ function Install-App {
   Log "Installed to $InstallExe (Start menu + desktop shortcut)."
 }
 function Register-Startup {
-  $user = "$env:USERDOMAIN\$env:USERNAME"
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   Register-ScheduledTask -TaskName 'OpenTune' -Force `
     -Action (New-ScheduledTaskAction -Execute $InstallExe -Argument '-Tray') `
     -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
@@ -871,37 +1063,50 @@ $BtnUninstall.Add_Click({
 })
 
 # ---- Monitor tab ----
-# shortcut: polled on the UI thread every 2 s while the tab is open (~100-300 ms); move to a runspace if it ever stutters
-$smi = (Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source
-function Get-GpuLine {
-  if ($smi) {
-    $line = & $smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total --format=csv,noheader,nounits | Select-Object -First 1
-    $n, $u, $t, $mu, $mt = "$line" -split ',\s*'
-    if ($mt) { return ('{0}  {1}%  {2} C  VRAM {3:N1}/{4:N1} GB' -f $n, $u, $t, ([double]$mu / 1024), ([double]$mt / 1024)) }
+# Read in the background: these take over a second on some PCs and would freeze the window.
+$monitor = [powershell]::Create().AddScript({
+  param($Smi)
+  $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue).PercentProcessorTime
+  $pm = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue
+  $gpu = $null
+  if (Test-Path $Smi) {
+    $n, $u, $t, $mu, $mt = "$(& $Smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total --format=csv,noheader,nounits | Select-Object -First 1)" -split ',\s*'
+    if ($mt) { $gpu = '{0}  {1}%  {2} C  VRAM {3:N1}/{4:N1} GB' -f $n, $u, $t, ([double]$mu / 1024), ([double]$mt / 1024) }
   }
-  $load = (Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue |
-           Where-Object Name -like '*engtype_3D' | Measure-Object UtilizationPercentage -Sum).Sum
-  '{0}  {1}% (3D)' -f ((Get-CimInstance Win32_VideoController).Name -join ' + '), [math]::Min(100, [int]$load)
-}
+  if (-not $gpu) {
+    $load = (Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Where-Object Name -like '*engtype_3D' | Measure-Object UtilizationPercentage -Sum).Sum
+    $gpu = '{0}  {1}% (3D)' -f ((Get-CimInstance Win32_VideoController).Name -join ' + '), [math]::Min(100, [int]$load)
+  }
+  [pscustomobject]@{ Cpu = $cpu; Os = (Get-CimInstance Win32_OperatingSystem); Gpu = $gpu; Free = $pm.FreeAndZeroPageListBytes / 1GB
+                     Standby = ($pm.StandbyCacheNormalPriorityBytes + $pm.StandbyCacheReserveBytes + $pm.StandbyCacheCoreBytes) / 1GB }
+}).AddArgument("$env:SystemRoot\System32\nvidia-smi.exe")   # full path: this runs as admin, so never search PATH for it
+$script:MonRun = $null
 function Update-Monitor {
-  try {
-    $cpu = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average
-    $os  = Get-CimInstance Win32_OperatingSystem
-    $pm  = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
-    $standby = $pm.StandbyCacheNormalPriorityBytes + $pm.StandbyCacheReserveBytes + $pm.StandbyCacheCoreBytes
-    $up  = (Get-Date) - $os.LastBootUpTime
-    $MonText.Text = ("CPU     {0} %`nRAM     {1:N1} / {2:N1} GB used   (free {3:N1} GB, standby cache {4:N1} GB)`nGPU     {5}`nTimer   {6:N2} ms`nBoost   {7}`nUptime  {8}d {9}h {10}m" -f $cpu,
-      (($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB), ($os.TotalVisibleMemorySize / 1MB),
-      ($pm.FreeAndZeroPageListBytes / 1GB), ($standby / 1GB), (Get-GpuLine), ([Boost]::QueryTimer() / 10000),
-      $(if ($script:Boosted) { 'ON' } else { 'off' }), $up.Days, $up.Hours, $up.Minutes)
-  } catch { $MonText.Text = "Monitor error: $_" }
+  if ($script:MonRun) {
+    if (-not $script:MonRun.IsCompleted) { return }
+    try {
+      $d = @($monitor.EndInvoke($script:MonRun))[0]
+      $up = (Get-Date) - $d.Os.LastBootUpTime
+      $power = [Windows.Forms.SystemInformation]::PowerStatus
+      $MonText.Text = ("CPU     {0} %`nRAM     {1:N1} / {2:N1} GB used   (free {3:N1} GB, standby cache {4:N1} GB)`nGPU     {5}`nTimer   {6:N2} ms`nPower   {7}`nBoost   {8}`nUptime  {9}d {10}h {11}m" -f $d.Cpu,
+        (($d.Os.TotalVisibleMemorySize - $d.Os.FreePhysicalMemory) / 1MB), ($d.Os.TotalVisibleMemorySize / 1MB), $d.Free, $d.Standby, $d.Gpu, ([Boost]::QueryTimer() / 10000),
+        $(if (Test-PluggedIn) { 'plugged in' } else { 'on battery, {0:P0} left' -f $power.BatteryLifePercent }),
+        $(if ($script:Boosted) { 'ON' } else { 'off' }), $up.Days, $up.Hours, $up.Minutes)
+    } catch { $MonText.Text = "Monitor error: $_" }
+  }
+  $script:MonRun = $monitor.BeginInvoke()
 }
-$monTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(2) }
-$monTimer.Add_Tick({ if ($Tabs.SelectedItem.Header -eq 'Monitor') { Update-Monitor } })
-$Tabs.Add_SelectionChanged({ if ($Tabs.SelectedItem.Header -eq 'Monitor') { Update-Monitor } })   # no 2 s "Loading..." wait
+$monTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(1) }
+$monTimer.Add_Tick({ if ($win.IsVisible -and $Tabs.SelectedItem.Header -eq 'Monitor') { Update-Monitor } })   # nothing runs while you play
+$Tabs.Add_SelectionChanged({ if ($Tabs.SelectedItem.Header -eq 'Monitor') { Update-Monitor } })
 $monTimer.Start()
 
+$hz = [Boost]::Displays() | ForEach-Object { [int]($_ -split '\|')[2] } | Sort-Object | Select-Object -Last 1
+$TipText.Text = "Biggest in-game wins: NVIDIA Reflex / AMD Anti-Lag on, FPS cap about 3 below your screen's refresh rate$(if ($hz -gt 30) { " ($($hz - 3) on your $hz Hz screen)" }), G-Sync/FreeSync on, V-Sync off, no frame generation in competitive games."
+
 Log 'OpenTune ready. Start with "Check PC". Your settings are backed up before any tweak.'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+if ($Pc.UserName -and $Pc.UserName -ne $me) { Log "Note: OpenTune is running as $me, not $($Pc.UserName). Mouse, Start menu, recording and app changes only affect $me." }
 
 # An error inside a button/timer handler is logged instead of killing the app (and Boost cleanup with it).
 $app.Add_DispatcherUnhandledException({ param($s, $e)
@@ -920,11 +1125,11 @@ if ($SelfTest) {
   [void]$win.ShowDialog()
   Check ($MonText.Text -notlike 'Monitor error*' -and $MonText.Text -ne 'Loading...') "monitor: $($MonText.Text)"
   Check ($HealthList.Children.Count -gt 0) 'Check PC tab did not render'
-  Check ($TweakList.Children.Count -gt $Tweaks.Count) 'Tweaks tab did not render'
+  Check (@($TweakList.Children | Where-Object { $_ -is [Windows.Controls.CheckBox] }).Count -eq @($Tweaks | Where-Object { Test-TweakFits $_ }).Count) 'Tweaks tab did not render'
   Check ($GameCount.Text -like 'Watching * games' -and $menu.Items.Count -eq 3 -and $win.Icon) 'Boost tab / tray menu / icon not set up'
   $notify.Dispose()
   if ($errors.Count) { $errors | ForEach-Object { Write-Host "FAIL $_" }; exit 1 }
-  Write-Host "OK: $($Tweaks.Count) tweaks, sandbox apply/backup/revert passed, $($health.Count) health checks ran, every tab rendered."
+  Write-Host "OK: $($Tweaks.Count) tweaks, sandbox apply/backup/revert passed, desktop and laptop power passed, $($health.Count) health checks ran, every tab rendered."
   Write-Host "--- Health scan of this PC ---"
   $health | ForEach-Object { Write-Host ("{0,-5} {1}" -f $_.Level, $_.Title) }
   exit 0

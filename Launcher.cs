@@ -12,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("OpenTune")]
 [assembly: AssemblyDescription("Open-source Windows gaming tune-up")]
 [assembly: AssemblyCopyright("MIT License - OpenTune contributors")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 static class Launcher {
     static int Main(string[] args) {
@@ -29,12 +29,20 @@ static class Launcher {
             string extra = "";
             foreach (string a in args) { if (a == "-Tray" || a == "-SelfTest") extra += " " + a; }   // only known switches
 
-            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+            // Full path: a bare "powershell.exe" would be looked for next to this exe first, e.g. in Downloads, and run as admin.
+            ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                 "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"" + extra);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+            psi.WorkingDirectory = Environment.SystemDirectory;
             psi.EnvironmentVariables["OPENTUNE_EXE"] = Assembly.GetExecutingAssembly().Location;
-            Process.Start(psi);
+            Process p = Process.Start(psi);
+            // A script blocked by company policy quits straight away, and its hidden window would hide the reason.
+            if (p.WaitForExit(15000) && p.ExitCode != 0) {
+                MessageBox.Show("Windows did not let OpenTune start.\n\nThis usually means scripts are blocked on this PC, which is common on work and school computers. Ask whoever manages it.",
+                    "OpenTune", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return 1;
+            }
             return 0;
         } catch (Exception e) {
             MessageBox.Show("OpenTune could not start:\n\n" + e.Message, "OpenTune", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -47,13 +55,13 @@ static class Launcher {
     static void PrepareAdminOnlyFolder(string dir) {
         SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        SecurityIdentifier me = WindowsIdentity.GetCurrent().User;
         if (Directory.Exists(dir)) {
             IdentityReference owner = Directory.GetAccessControl(dir).GetOwner(typeof(SecurityIdentifier));
-            if (!owner.Equals(admins) && !owner.Equals(system) && !owner.Equals(me)) Directory.Delete(dir, true);
+            if (!owner.Equals(admins) && !owner.Equals(system)) Directory.Delete(dir, true);   // an owner can always change the permissions back
         }
         DirectorySecurity sec = new DirectorySecurity();
         sec.SetAccessRuleProtection(true, false);
+        sec.SetOwner(admins);
         foreach (SecurityIdentifier sid in new SecurityIdentifier[] { admins, system })
             sec.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));

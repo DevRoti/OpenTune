@@ -6,8 +6,8 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 Add-Type -AssemblyName System.Drawing
 
-$csc = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path $csc)) { throw ".NET Framework 4 compiler not found at $csc" }
+$csc = Get-Item "$env:windir\Microsoft.NET\Framework*\v4.0.30319\csc.exe" | Select-Object -Last 1 -ExpandProperty FullName   # 32-bit, 64-bit or Arm
+if (-not $csc) { throw '.NET Framework 4 compiler not found.' }
 New-Item -ItemType Directory build -Force | Out-Null
 
 # --- Icon: lightning bolt on a blue rounded square, PNG-compressed .ico with 4 sizes ---
@@ -47,7 +47,7 @@ $bw.Flush(); [IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'build\OpenTune.i
 @'
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="1.1.0.0" name="OpenTune.Launcher"/>
+  <assemblyIdentity version="1.2.0.0" name="OpenTune.Launcher"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
       <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
