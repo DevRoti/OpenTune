@@ -47,7 +47,7 @@ $bw.Flush(); [IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'build\OpenTune.i
 @'
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="1.2.0.0" name="OpenTune.Launcher"/>
+  <assemblyIdentity version="1.3.0.0" name="OpenTune.Launcher"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
       <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>

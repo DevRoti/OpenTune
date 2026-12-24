@@ -362,7 +362,13 @@ public static class Boost {
 
   // Timer resolution in 100 ns units (5000 = 0.5 ms)
   public static uint QueryTimer() { uint a, b, c; NtQueryTimerResolution(out a, out b, out c); return c; }
+  public static uint FinestTimer() { uint a, b, c; NtQueryTimerResolution(out a, out b, out c); return b; }
+  [StructLayout(LayoutKind.Sequential)] struct Throttling { public uint Version, ControlMask, StateMask; }
+  [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int infoClass, ref Throttling t, int len);
   public static uint SetTimer(bool on) {
+    // Windows 11 drops the timer of a hidden program after ~3 seconds, and OpenTune sits in the tray while you play. This asks it not to.
+    var t = new Throttling { Version = 1, ControlMask = on ? 4u : 0u };   // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, off. Windows 10 ignores this.
+    SetProcessInformation(GetCurrentProcess(), 4, ref t, Marshal.SizeOf(t));
     uint min, max, cur; NtQueryTimerResolution(out min, out max, out cur);
     NtSetTimerResolution(max, on, out cur); return cur;   // "max" is the finest interval the hardware allows
   }
@@ -1275,6 +1281,10 @@ if ($SelfTest) {
   Check (@($LoadList.Children | Where-Object { $_.Tag -eq 'NotRunningNow' -and $_.IsChecked }).Count -eq 1) 'a picked app that is not running can not be unticked'
   $Tabs.SelectedIndex = $Tabs.Items.Count - 1; $driver.Start()   # start on Monitor so it ticks, then walk every tab
   [void]$win.ShowDialog()
+  [void][Boost]::SetTimer($true); $until = (Get-Date).AddSeconds(5)   # the window is gone now, like OpenTune in the tray
+  while ((Get-Date) -lt $until) { Invoke-UiPump; Start-Sleep -Milliseconds 50 }
+  Check ([Boost]::QueryTimer() -le [Boost]::FinestTimer()) "timer fell back to $([Boost]::QueryTimer() / 10000) ms while hidden"
+  [void][Boost]::SetTimer($false)
   Check ($MonText.Text -notlike 'Monitor error*' -and $MonText.Text -ne 'Loading...') "monitor: $($MonText.Text)"
   Check ($HealthList.Children.Count -gt 0) 'Check PC tab did not render'
   Check (@($TweakList.Children | Where-Object { $_ -is [Windows.Controls.CheckBox] }).Count -eq @($Tweaks | Where-Object { Test-TweakFits $_ }).Count) 'Tweaks tab did not render'
