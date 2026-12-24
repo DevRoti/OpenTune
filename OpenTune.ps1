@@ -157,15 +157,17 @@ function Write-JsonAtomic($Path, $Obj) {   # write to .tmp then swap, so a crash
 }
 function Write-Backup($o) { Write-JsonAtomic $BackupFile $o }
 
-# ---- Settings (Auto Boost, extra games) ----
+# ---- Settings (Auto Boost, extra games, apps to close) ----
+$NameRx = '^[\w .+()\-]{1,64}$'   # process names we accept: no wildcards or shell characters
 $SettingsFile = Join-Path $env:ProgramData 'OpenTune\settings.json'
 function Read-Settings {
-  $s = [pscustomobject]@{ AutoBoost = $true; Games = @() }
+  $s = [pscustomobject]@{ AutoBoost = $true; Games = @(); Close = @() }
   if (Test-Path $SettingsFile) {
     try {
       $o = Get-Content $SettingsFile -Raw | ConvertFrom-Json
       if ($null -ne $o.AutoBoost) { $s.AutoBoost = [bool]$o.AutoBoost }
-      $s.Games = @($o.Games | Where-Object { "$_" -match '^[\w .\-]{1,64}$' })
+      $s.Games = @($o.Games | Where-Object { "$_" -match $NameRx })
+      $s.Close = @($o.Close | Where-Object { "$_" -match $NameRx })
     } catch {}
   }
   $s
@@ -180,6 +182,47 @@ function Get-RunningGame($Names) {
   $p = Get-Process -Name @($Names) -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($p) { $p.ProcessName }
 }
+
+# ---- Background apps: see what uses the CPU, close only what the user picked when Boost starts ----
+$MySession  = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$GuardRx    = 'Riot Vanguard|EasyAntiCheat|BattlEye|FACEIT'
+$LauncherRx = '^(steam\w*|Riot ?Client\w*|LeagueClient\w*|EpicGamesLauncher|EpicWebHelper|EA(Desktop|Launcher|BackgroundService|LocalHostSvc)|Battle\.net|Agent|Ubisoft\w*|upc|GalaxyClient.*|Launcher|SocialClubHelper|XboxPcApp\w*|Roblox\w*|PlayGTAV)$'
+$HelperRx   = '^(node|python\w*|javaw?|pwsh|dotnet|msedgewebview2|chrome-headless-shell)$'
+# Why a process (Win32_Process) must be left alone, or nothing when it may be closed. Checked again right before
+# closing, so an edited settings.json can't make OpenTune close Windows parts, anti-cheat or a game.
+function Get-KeepReason($p) {
+  $name = $p.Name -replace '\.exe$'
+  if ($p.ExecutablePath -match $GuardRx) { 'Anti-cheat: your games need it.' }
+  elseif ($name -match $LauncherRx -or $name -in $script:GameNames) { 'A game or its launcher: closing it could close your game. Check its own settings for "close while playing".' }
+  elseif ($p.SessionId -ne $MySession -or -not $p.ExecutablePath -or $p.ExecutablePath -like "$env:windir\*") { 'Part of Windows, a driver or security: leave it on.' }
+  elseif ($name -match $HelperRx -or $name -notmatch $NameRx) { 'A helper that other programs run: close the program that started it instead.' }
+}
+# Share of total CPU per process over a few seconds. Two readings of Windows' own counters, so it also works where performance counters are broken.
+$MeasureApps = { param($Seconds)
+  $old = @{}; Get-CimInstance Win32_Process | ForEach-Object { $old["$($_.ProcessId) $($_.CreationDate)"] = $_.KernelModeTime + $_.UserModeTime }
+  $clock = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Seconds $Seconds
+  $now = @(Get-CimInstance Win32_Process); $full = $clock.Elapsed.TotalSeconds * 1e7 * [Environment]::ProcessorCount
+  foreach ($p in $now) {
+    $was = $old["$($p.ProcessId) $($p.CreationDate)"]
+    if ($p.ProcessId -and $null -ne $was) {
+      [pscustomobject]@{ Name = $p.Name; Cpu = ($p.KernelModeTime + $p.UserModeTime - $was) / $full * 100; SessionId = $p.SessionId; ExecutablePath = $p.ExecutablePath }
+    }
+  }
+}
+function Get-PickedProcess {
+  if ($script:Settings.Close) { Get-CimInstance Win32_Process | Where-Object { ($_.Name -replace '\.exe$') -in $script:Settings.Close -and -not (Get-KeepReason $_) } }
+}
+# Step 1: ask every window to close, like clicking its X, so an app can still offer to save.
+function Request-CloseApps { foreach ($p in Get-PickedProcess) { [void][Boost]::Windows($p.ProcessId, $true) } }
+# Step 2, a few seconds later: an app that still shows a window is asking something, so leave it. What only runs hidden is stopped.
+function Complete-CloseApps {
+  foreach ($g in Get-PickedProcess | Group-Object Name) {
+    $name = $g.Name -replace '\.exe$'
+    if ($g.Group | Where-Object { [Boost]::Windows($_.ProcessId, $false) }) { "Left $name open - it still has a window, maybe with unsaved work." }
+    else { $g.Group | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "Closed $name." }
+  }
+}
+
 function Get-RegSnapshot($Path, $Name) {
   $item = Get-Item -Path $Path -ErrorAction SilentlyContinue
   if ($item -and ($item.GetValueNames() -contains $Name)) {
@@ -319,7 +362,13 @@ public static class Boost {
 
   // Timer resolution in 100 ns units (5000 = 0.5 ms)
   public static uint QueryTimer() { uint a, b, c; NtQueryTimerResolution(out a, out b, out c); return c; }
+  public static uint FinestTimer() { uint a, b, c; NtQueryTimerResolution(out a, out b, out c); return b; }
+  [StructLayout(LayoutKind.Sequential)] struct Throttling { public uint Version, ControlMask, StateMask; }
+  [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int infoClass, ref Throttling t, int len);
   public static uint SetTimer(bool on) {
+    // Windows 11 drops the timer of a hidden program after ~3 seconds, and OpenTune sits in the tray while you play. This asks it not to.
+    var t = new Throttling { Version = 1, ControlMask = on ? 4u : 0u };   // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, off. Windows 10 ignores this.
+    SetProcessInformation(GetCurrentProcess(), 4, ref t, Marshal.SizeOf(t));
     uint min, max, cur; NtQueryTimerResolution(out min, out max, out cur);
     NtSetTimerResolution(max, on, out cur); return cur;   // "max" is the finest interval the hardware allows
   }
@@ -331,6 +380,24 @@ public static class Boost {
     LookupPrivilegeValue(null, "SeProfileSingleProcessPrivilege", out tp.Luid);
     AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero); CloseHandle(tok);
     int cmd = 4; return NtSetSystemInformation(80, ref cmd, 4);         // SystemMemoryListInformation, MemoryPurgeStandbyList
+  }
+
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  // Counts a program's real windows: visible, titled, not a tool window or a pop-up of another one. close = also ask each to close (WM_CLOSE).
+  public static int Windows(uint pid, bool close) {
+    int n = 0;
+    EnumWindows((h, l) => { uint owner; GetWindowThreadProcessId(h, out owner);
+      if (owner == pid && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero && GetWindowTextLength(h) > 0 && (GetWindowLong(h, -20) & 0x80) == 0) {
+        n++; if (close) PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
+      return true; }, IntPtr.Zero);
+    return n;
   }
 
   // Windows power mode (the Settings > System > Power choice). All zeros = Balanced.
@@ -558,6 +625,17 @@ $xaml = @'
           <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="HealthList"/></ScrollViewer>
         </DockPanel>
       </TabItem>
+      <TabItem Header="Background apps">
+        <DockPanel Margin="10">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+            <Button x:Name="BtnMeasure" Content="Check CPU use"/>
+            <TextBlock Style="{StaticResource Hint}" Margin="12,0,0,0" Text="Takes about 5 seconds. Checking never closes anything."/>
+          </StackPanel>
+          <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Foreground="#e6e6e6" Margin="0,0,0,4"
+                     Text="Tick an app to close it every time Boost starts, including Auto Boost. Apps with a window can still ask you to save. Apps running hidden are stopped straight away. They don't reopen by themselves."/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="LoadList"/></ScrollViewer>
+        </DockPanel>
+      </TabItem>
       <TabItem Header="Tweaks">
         <DockPanel Margin="10">
           <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,10,0,0">
@@ -657,12 +735,52 @@ if ($SelfTest) {
   # Settings round-trip + game detection (temp file; real settings untouched)
   $SettingsFile = Join-Path $env:TEMP "OpenTune-selftest-settings-$PID.json"
   $st = Read-Settings; Check ($st.AutoBoost -and $st.Games.Count -eq 0) 'default settings wrong'
-  $st.AutoBoost = $false; $st.Games = @('MyGame', 'bad;name&calc'); Write-Settings $st
+  $st.AutoBoost = $false; $st.Games = @('MyGame', 'bad;name&calc'); $st.Close = @('notepad++', '*'); Write-Settings $st
   $st2 = Read-Settings
-  Check (-not $st2.AutoBoost -and $st2.Games.Count -eq 1 -and $st2.Games[0] -eq 'MyGame') 'settings round-trip / name validation failed'
+  Check (-not $st2.AutoBoost -and $st2.Games.Count -eq 1 -and $st2.Games[0] -eq 'MyGame' -and "$($st2.Close)" -eq 'notepad++') 'settings round-trip / name validation failed'
   Remove-Item $SettingsFile -ErrorAction SilentlyContinue   # UI dry run below keeps using this temp path
   Check ((Get-RunningGame @('powershell')) -eq 'powershell') 'game detection did not see a running process'
   Check ($null -eq (Get-RunningGame @('no-such-game-xyz'))) 'game detection false positive'
+
+  # Closing apps: throwaway programs made here, off-screen. A = hidden, B = normal window, C = refuses to close (like "save changes?")
+  function Fake($Name, $Path, $Session = $MySession) { [pscustomobject]@{ Name = "$Name.exe"; ExecutablePath = $Path; SessionId = $Session } }
+  $script:GameNames = $DefaultGames; $pf = $env:ProgramFiles
+  foreach ($c in @( @('Discord', "$pf\Discord\Discord.exe", $true), @('notepad++', "$pf\Notepad++\notepad++.exe", $true), @('explorer', "$env:windir\explorer.exe", $false), @('vgtray', "$pf\Riot Vanguard\vgtray.exe", $false),
+                    @('MsMpEng', $null, $false), @('steamwebhelper', "$pf\Steam\steamwebhelper.exe", $false), @('Riot Client', "$pf\Riot\Riot Client.exe", $false), @('cs2', "$pf\Steam\cs2.exe", $false), @('node', "$pf\nodejs\node.exe", $false) )) {
+    Check ((-not (Get-KeepReason (Fake $c[0] $c[1]))) -eq $c[2]) "closing rule wrong for $($c[0])"
+  }
+  Check ((Get-KeepReason (Fake 'LeagueClient' $null)) -like 'A game*') 'League hides its location behind anti-cheat, but should still be called a game'
+  Check (Get-KeepReason (Fake 'SomeService' "$pf\X\SomeService.exe" 0)) 'closing rule: a service could be closed'
+  $dir = Join-Path $env:TEMP "OpenTune-selftest-apps-$PID"; New-Item -ItemType Directory $dir -Force | Out-Null; $made = @()
+  try {
+    Add-Type -ReferencedAssemblies System.Windows.Forms -OutputAssembly "$dir\app.exe" -OutputType WindowsApplication -TypeDefinition @'
+using System.Windows.Forms;
+class TestApp : Form {
+  protected override bool ShowWithoutActivation { get { return true; } }
+  static void Main() {
+    string me = Application.ExecutablePath;
+    if (me.EndsWith("A.exe")) { System.Threading.Thread.Sleep(60000); return; }
+    var w = new TestApp { Text = "OpenTune self-test", StartPosition = FormStartPosition.Manual, Left = -32000 };
+    w.FormClosing += (s, e) => { e.Cancel = me.EndsWith("C.exe"); };
+    Application.Run(w);
+  }
+}
+'@
+    $made = @(foreach ($x in 'A', 'B', 'C') { Copy-Item "$dir\app.exe" "$dir\OpenTuneTest$x.exe"; Start-Process "$dir\OpenTuneTest$x.exe" -PassThru })
+    $made += Start-Process "$env:windir\System32\PING.EXE" '-n 60 127.0.0.1' -WindowStyle Hidden -PassThru   # stands in for a part of Windows
+    Start-Sleep 2
+    $script:Settings = [pscustomobject]@{ Close = @() }
+    Request-CloseApps; Check (-not (Complete-CloseApps) -and -not ($made | Where-Object HasExited)) 'nothing picked, but an app was closed'
+    $script:Settings.Close = @('OpenTuneTestA', 'OpenTuneTestB', 'OpenTuneTestC', 'PING')
+    Request-CloseApps; Start-Sleep 2; $said = @(Complete-CloseApps); Start-Sleep -Milliseconds 500
+    Check ($made[0].HasExited) 'hidden app was not closed'
+    Check ($made[1].HasExited) 'app with a window was not closed'
+    Check (-not $made[2].HasExited -and ($said -like 'Left OpenTuneTestC open*')) 'UNSAVED WORK: an app that asked to stay open was closed'
+    Check (-not $made[3].HasExited -and -not ($said -like '*PING*')) 'TAMPER: settings made OpenTune close a part of Windows'
+  } finally { $made | Where-Object { -not $_.HasExited } | Stop-Process -Force; Start-Sleep -Milliseconds 300; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+  $load = @(& $MeasureApps 1)
+  $sum = ($load | Measure-Object Cpu -Sum).Sum
+  Check ($load.Count -gt 5 -and $sum -gt 0 -and $sum -le 105 -and -not ($load | Where-Object Cpu -lt 0)) "CPU check gave odd numbers ($($load.Count) apps, $sum%)"
 
   # Other people's hardware
   foreach ($c in @( @(1, 3, $false), @(2, 1, $true), @(2, 10, $true), @(8, 31, $true), @(0, 9, $true), @(3, 7, $false) )) { Check ((Test-Laptop $c[0] $c[1]) -eq $c[2]) "laptop detection wrong for type $($c[0]) chassis $($c[1])" }
@@ -748,7 +866,7 @@ $win = [Windows.Markup.XamlReader]::Parse($xaml)
 $area = [Windows.SystemParameters]::WorkArea   # small laptop screens: keep every button on screen
 $win.Width = [math]::Min($win.Width, $area.Width); $win.Height = [math]::Min($win.Height, $area.Height)
 foreach ($n in 'Tabs', 'TweakList', 'AppList', 'HealthList', 'LogBox', 'MonText', 'BtnApply', 'BtnRevert', 'BtnUndoAll',
-               'BtnRemoveApps', 'BtnRestore', 'BtnClean', 'BtnDns', 'BtnPing', 'BtnRollback', 'BtnBoost', 'BoostStatus', 'TipText', 'BtnScan',
+               'BtnRemoveApps', 'BtnRestore', 'BtnClean', 'BtnDns', 'BtnPing', 'BtnRollback', 'BtnBoost', 'BoostStatus', 'TipText', 'BtnScan', 'BtnMeasure', 'LoadList',
                'ChkAuto', 'GameCount', 'BtnAddGame', 'ChkStartup', 'BtnInstall', 'BtnUninstall') {
   Set-Variable $n $win.FindName($n)
 }
@@ -789,7 +907,7 @@ function New-RestorePoint {
 
 # A tick box with a title, a status and its explanation underneath (not in a tooltip: touch screens cannot hover)
 function New-Check($Title, $Detail, $Tag, $Status, $StatusColor) {
-  $head = New-Object Windows.Controls.TextBlock -Property @{ TextWrapping = 'Wrap' }
+  $head = New-Object Windows.Controls.TextBlock -Property @{ TextWrapping = 'Wrap'; Foreground = '#e6e6e6' }
   $head.Inlines.Add((New-Object Windows.Documents.Run -Property @{ Text = $Title; FontWeight = 'SemiBold' }))
   if ($Status) { $head.Inlines.Add((New-Object Windows.Documents.Run -Property @{ Text = "   $Status"; Foreground = $StatusColor })) }
   $panel = New-Object Windows.Controls.StackPanel -Property @{ Margin = '6,0,12,0' }
@@ -920,6 +1038,8 @@ function Clear-StandbyMemory([switch]$Force) {
 $memTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(5) }
 $memTimer.Add_Tick({ try { Clear-StandbyMemory } catch { $memTimer.Stop(); Log "Memory clearing is not available on this PC: $_" } })
 
+$closeTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(5) }   # time for apps to close or ask to save
+$closeTimer.Add_Tick({ $closeTimer.Stop(); try { Complete-CloseApps | ForEach-Object { Log $_ } } catch { Log "Closing apps failed: $_" } })
 function Start-Boost {
   try { Log (Start-BoostPower) } catch { Log "Power: left alone - $_." }
   if ($Build -ge 22000 -and -not $IsLaptop -and -not (Test-Tweak $timerTweak)) {
@@ -932,9 +1052,10 @@ function Start-Boost {
   $BtnBoost.Content = 'STOP GAME BOOST'; $BtnBoost.Background = '#c0392b'
   $BoostStatus.Text = 'Boost is ON. You can close this window - OpenTune keeps running in the tray.'
   $miBoost.Text = 'Stop Game Boost'; $notify.Text = 'OpenTune - Boost ON'
+  if ($script:Settings.Close) { try { Request-CloseApps; $closeTimer.Start() } catch { Log "Closing apps failed: $_" } }
 }
 function Stop-Boost {
-  $memTimer.Stop()
+  $memTimer.Stop(); $closeTimer.Stop()
   [void][Boost]::SetTimer($false)
   try { if (Restore-BoostPower) { Log 'Power: back to your own setting.' } elseif (Test-Path $PowerFile) { Log 'Power: your plugged-in setting comes back when you plug in again.' } }
   catch { Log "Power: could not put your setting back: $_" }
@@ -998,11 +1119,46 @@ $BtnAddGame.Add_Click({
   $dlg = New-Object Microsoft.Win32.OpenFileDialog -Property @{ Filter = 'Game (*.exe)|*.exe'; Title = 'Pick the game''s .exe' }
   if ($dlg.ShowDialog()) {
     $name = [IO.Path]::GetFileNameWithoutExtension($dlg.FileName)
-    if ($name -notmatch '^[\w .\-]{1,64}$') { Log "Can't use that file name: $name"; return }
+    if ($name -notmatch $NameRx) { Log "Can't use that file name: $name"; return }
     if ($name -in $script:GameNames) { Log "$name is already on the list."; return }
     $script:Settings.Games = @($script:Settings.Games) + $name; Write-Settings $script:Settings; Update-GameList
     Log "Auto Boost will now also watch $name.exe"
   }
+})
+
+# ---- Background apps tab ----
+function Show-Load($Load) {
+  $LoadList.Children.Clear()
+  $rows = @($Load | Group-Object Name | ForEach-Object {
+    $can = @($_.Group | Where-Object { -not (Get-KeepReason $_) }); $one = @($can + $_.Group)[0]
+    $title = try { [Diagnostics.FileVersionInfo]::GetVersionInfo($one.ExecutablePath).FileDescription } catch {}
+    $name = $_.Name -replace '\.exe$'
+    [pscustomobject]@{ Name = $name; Title = $(if ("$title".Trim()) { $title } else { $name }); Cpu = ($_.Group | Measure-Object Cpu -Sum).Sum; Keep = $(if (-not $can) { Get-KeepReason $one }) }
+  } | Sort-Object Cpu -Descending)
+  $picked = @($script:Settings.Close)
+  $apps = @($rows | Where-Object { -not $_.Keep -and ($_.Cpu -ge 0.1 -or $_.Name -in $picked) }) +   # picked apps always show, so they can be unticked
+          @($picked | Where-Object { $_ -notin $rows.Name } | ForEach-Object { [pscustomobject]@{ Name = $_; Title = $_; Cpu = $null } })
+  function Add-Head($Text) { [void]$LoadList.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $Text; FontSize = 16; FontWeight = 'SemiBold'; Margin = '0,14,0,4'; Foreground = '#7fb2ff' })) }
+  if ($apps) { Add-Head 'You can close these' }
+  foreach ($a in $apps) {
+    $use = if ($null -eq $a.Cpu) { $(if ($Load) { 'not running' }) } else { '{0:N1}% CPU' -f $a.Cpu }
+    $box = New-Check $a.Title "$($a.Name).exe" $a.Name $use $(if ($a.Cpu -ge 3) { '#ffb347' } else { '#9aa3ad' })
+    $box.IsChecked = $a.Name -in $picked
+    $box.Add_Click({ param($s)
+      $script:Settings.Close = @($script:Settings.Close | Where-Object { $_ -ne $s.Tag }) + @(if ($s.IsChecked) { $s.Tag }); Write-Settings $script:Settings
+      Log "Boost will $(if ($s.IsChecked) { 'now' } else { 'no longer' }) close $($s.Tag)." })
+    [void]$LoadList.Children.Add($box)
+  }
+  $busy = @($rows | Where-Object { $_.Keep -and $_.Cpu -ge 1 } | Select-Object -First 8)
+  if ($busy) { Add-Head 'Also busy, but leave these alone' }
+  foreach ($b in $busy) {
+    $row = New-Check $b.Title "$($b.Name).exe. $($b.Keep)" $null ('{0:N1}% CPU' -f $b.Cpu) '#9aa3ad'
+    $panel = $row.Content; $row.Content = $null; $panel.Margin = '6,6'; [void]$LoadList.Children.Add($panel)   # same look, no tick box
+  }
+}
+Show-Load
+$BtnMeasure.Add_Click({
+  try { Show-Load @(Invoke-Busy 'Checking CPU use (5 seconds)' $MeasureApps 5); Log 'CPU check finished. Check again with a game open to see what competes with it.' } catch { Log "CPU check failed: $_" }
 })
 $gameTimer = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromSeconds(5) }
 $gameTimer.Add_Tick({
@@ -1121,15 +1277,21 @@ if ($SelfTest) {
   $script:step = 0
   $driver = New-Object Windows.Threading.DispatcherTimer -Property @{ Interval = [TimeSpan]::FromMilliseconds(700) }
   $driver.Add_Tick({ if ($script:step -lt $Tabs.Items.Count) { $Tabs.SelectedIndex = $script:step; $script:step++ } else { $driver.Stop(); $win.Close() } })
-  $Tabs.SelectedIndex = 5; $driver.Start()   # start on Monitor so it ticks, then walk every tab
+  $script:Settings.Close = @('NotRunningNow'); Show-Load $load
+  Check (@($LoadList.Children | Where-Object { $_.Tag -eq 'NotRunningNow' -and $_.IsChecked }).Count -eq 1) 'a picked app that is not running can not be unticked'
+  $Tabs.SelectedIndex = $Tabs.Items.Count - 1; $driver.Start()   # start on Monitor so it ticks, then walk every tab
   [void]$win.ShowDialog()
+  [void][Boost]::SetTimer($true); $until = (Get-Date).AddSeconds(5)   # the window is gone now, like OpenTune in the tray
+  while ((Get-Date) -lt $until) { Invoke-UiPump; Start-Sleep -Milliseconds 50 }
+  Check ([Boost]::QueryTimer() -le [Boost]::FinestTimer()) "timer fell back to $([Boost]::QueryTimer() / 10000) ms while hidden"
+  [void][Boost]::SetTimer($false)
   Check ($MonText.Text -notlike 'Monitor error*' -and $MonText.Text -ne 'Loading...') "monitor: $($MonText.Text)"
   Check ($HealthList.Children.Count -gt 0) 'Check PC tab did not render'
   Check (@($TweakList.Children | Where-Object { $_ -is [Windows.Controls.CheckBox] }).Count -eq @($Tweaks | Where-Object { Test-TweakFits $_ }).Count) 'Tweaks tab did not render'
   Check ($GameCount.Text -like 'Watching * games' -and $menu.Items.Count -eq 3 -and $win.Icon) 'Boost tab / tray menu / icon not set up'
   $notify.Dispose()
   if ($errors.Count) { $errors | ForEach-Object { Write-Host "FAIL $_" }; exit 1 }
-  Write-Host "OK: $($Tweaks.Count) tweaks, sandbox apply/backup/revert passed, desktop and laptop power passed, $($health.Count) health checks ran, every tab rendered."
+  Write-Host "OK: $($Tweaks.Count) tweaks, sandbox apply/backup/revert passed, desktop and laptop power passed, closing apps passed, $($health.Count) health checks ran, every tab rendered."
   Write-Host "--- Health scan of this PC ---"
   $health | ForEach-Object { Write-Host ("{0,-5} {1}" -f $_.Level, $_.Title) }
   exit 0

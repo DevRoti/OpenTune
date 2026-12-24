@@ -12,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("OpenTune")]
 [assembly: AssemblyDescription("Open-source Windows gaming tune-up")]
 [assembly: AssemblyCopyright("MIT License - OpenTune contributors")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 static class Launcher {
     static int Main(string[] args) {
