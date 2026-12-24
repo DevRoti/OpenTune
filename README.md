@@ -38,6 +38,10 @@ This uses the C# compiler built into Windows, with no downloads. It runs the sel
   - outdated or missing GPU driver
   - Game Mode off, HAGS and Memory Integrity state
   - power saver plan, low disk space, pending restart, mouse acceleration
+- **Background apps:** shows which apps are using your CPU. Tick the ones Boost should close every time it starts.
+  - Nothing is closed unless you tick it. Windows parts, drivers, anti-cheat, games and their launchers can't be ticked.
+  - Apps with a window are asked to close normally, so they can still offer to save. If one is still open after 5 seconds, it's left alone. Apps that only run hidden are stopped straight away.
+  - Closed apps don't reopen when Boost ends.
 - **Tweaks:** 13 research-backed settings. Before any change, your current values are saved to `%ProgramData%\OpenTune\backup.json`. **Revert** puts back exactly what you had, and **Undo all** reverts everything OpenTune changed.
 - **Debloat:** removes common preinstalled apps. Only installed ones are listed.
 - **Tools:** restore point (it tells you if Windows skipped one), System Restore, temp-file cleanup, flush DNS, ping/jitter test.
@@ -49,7 +53,7 @@ This uses the C# compiler built into Windows, with no downloads. It runs the sel
 - Start with Windows runs the copy in `C:\Program Files\OpenTune` (admin-only), so another program can't swap the exe the logon task launches.
 - If a button or timer hits an error, it's logged instead of crashing the app.
 - Slow tasks run in the background, so the window never freezes.
-- `OpenTune.ps1 -SelfTest` checks the tweak list and runs apply → backup → revert on a throwaway registry key. It plays through Boost on a pretend desktop and a pretend laptop, then runs the health scan and opens every tab off-screen. It never touches your real settings.
+- `OpenTune.ps1 -SelfTest` checks the tweak list and runs apply → backup → revert on a throwaway registry key. It plays through Boost on a pretend desktop and a pretend laptop, and closes a few throwaway test programs. It then runs the health scan and opens every tab off-screen. It never touches your real settings.
 
 ## Add a tweak
 ```powershell
